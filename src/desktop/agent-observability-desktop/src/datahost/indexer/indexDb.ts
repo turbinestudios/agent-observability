@@ -48,7 +48,7 @@ import { approxPercentile, percentileOverflows } from '@agent-observability/core
  */
 
 /** Bump to invalidate every existing index (drop-and-rebuild, no migration). */
-export const SCHEMA_VERSION = 6;
+export const SCHEMA_VERSION = 7;
 
 /**
  * Version of the ANALYSIS heuristics behind `session_analysis` and its child

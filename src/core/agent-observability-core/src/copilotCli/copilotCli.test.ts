@@ -110,6 +110,54 @@ describe('usage', () => {
     expect(usage.byModel.get('gpt-5')?.llmCalls).toBe(4);
   });
 
+  const record = (model: string, input: number, output: number, cacheRead: number, nano: number): CliEvent =>
+    ev('session.usage_record', {
+      usage: { model, inputTokens: input, outputTokens: output, cacheReadTokens: cacheRead, reasoningTokens: 1, copilotUsage: { totalNanoAiu: nano } },
+    });
+
+  it('reads a resumed session’s open segment from its usage records, not its cumulative checkpoint', () => {
+    const usage = summarizeCliUsage([
+      record('gpt-5', 1000, 100, 0, 1_000_000_000),
+      ev('assistant.message', { model: 'gpt-5', outputTokens: 100 }),
+      shutdown('gpt-5', 1000, 100, 0, 1_000_000_000),
+      ev('session.resume'),
+      record('claude-opus-5.5', 5000, 30, 4000, 3_000_000_000),
+      ev('assistant.message', { model: 'claude-opus-5.5', outputTokens: 30 }),
+      record('gpt-5-mini', 200, 10, 0, 50),
+      ev('assistant.message', { model: 'gpt-5-mini', outputTokens: 10 }),
+      // Cumulative since the session began: adding it would count the first segment twice.
+      ev('session.usage_checkpoint', { totalNanoAiu: 4_000_000_050 }),
+    ]);
+    expect(usage).toMatchObject({ inputTokens: 6200, outputTokens: 140, cachedTokens: 4000, aiuNano: 4_000_000_050 });
+    expect(usage.byModel.get('claude-opus-5.5')).toMatchObject({ llmCalls: 1, inputTokens: 5000, outputTokens: 30, reasoningTokens: 1 });
+    expect(usage.byModel.get('gpt-5-mini')).toMatchObject({ llmCalls: 1, inputTokens: 200 });
+    expect(usage.byModel.get('gpt-5')?.llmCalls).toBe(2);
+  });
+
+  it('counts records followed by their shutdown once', () => {
+    const usage = summarizeCliUsage([
+      record('gpt-5', 600, 60, 0, 1_000_000_000),
+      record('gpt-5', 400, 40, 0, 1_000_000_000),
+      ev('session.usage_checkpoint', { totalNanoAiu: 2_000_000_000 }),
+      shutdown('gpt-5', 1000, 100, 0, 2_000_000_000),
+    ]);
+    expect(usage).toMatchObject({ inputTokens: 1000, outputTokens: 100, aiuNano: 2_000_000_000 });
+  });
+
+  it('starts no turn for the prompt a sub-agent was given', () => {
+    const detail = buildCliSessionDetail(
+      session([
+        ev('user.message', { content: 'Plan it' }),
+        ev('assistant.message', { model: 'gpt-5', toolRequests: [{ toolCallId: 't1', name: 'task' }] }),
+        ev('user.message', { content: 'Read the docs', source: 'agent-abc' }),
+        ev('assistant.message', { model: 'gpt-5-mini', content: 'Read.' }),
+        ev('assistant.message', { model: 'gpt-5', content: 'Planned.' }),
+      ]),
+    );
+    expect(detail.turns).toHaveLength(1);
+    expect(detail.turns[0]).toMatchObject({ userRequest: 'Plan it', llmCalls: 3, finalResponse: 'Planned.' });
+  });
+
   it('leaves a session with no billed figure unpriced, never zero', () => {
     const detail = buildCliSessionDetail(session([ev('user.message', { content: 'x' }), shutdown('claude-opus-4.6', 100, 10, 0)]));
     expect(detail.summary.costMicros).toBeUndefined();

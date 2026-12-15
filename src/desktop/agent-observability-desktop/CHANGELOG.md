@@ -9,6 +9,22 @@ why some released versions are absent: they changed nothing you could notice.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [2.7.1] - 2026-12-15
+
+### Fixed
+
+- **Copilot CLI sessions that are still open, or were resumed, now show their
+  full token count and cost.** This includes sessions you run from VS Code
+  with the Copilot CLI agent. Before, everything after a resume was missing
+  its input tokens, and the cost could count the first part of the session
+  twice.
+- A sub-agent's instructions no longer appear as an extra prompt you typed in
+  a Copilot CLI session.
+- The first time you start this version, the app reads all your sessions
+  again so the corrected figures reach the ones it already listed. Your tags,
+  notes and hidden sessions are kept. The session list may take a moment to
+  fill.
+
 ## [2.7.0] - 2026-11-19
 
 ### Added

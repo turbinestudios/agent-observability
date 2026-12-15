@@ -27,8 +27,16 @@ import type { StoreModelUsage } from './sessionStoreUsage';
  * - Billed usage is `totalNanoAiu` (newer builds only). It converts with the
  *   same `aiuToUsd` the VS Code Copilot source uses; a session with no AIU
  *   figure is UNPRICED, never zero.
- * - The still-open segment after the last shutdown has no totals yet: output
- *   tokens come from its messages, AIU from its last `usage_checkpoint`.
+ * - The still-open segment after the last shutdown has no totals yet. Newer
+ *   runtimes (probed December 2026, sessions hosted by VS Code's
+ *   `vscode-agent-host`) write one `session.usage_record` per model call,
+ *   sub-agent calls included, whose sums match the next shutdown's
+ *   `modelMetrics` exactly; the open segment is read from those. Their
+ *   `usage_checkpoint` is cumulative across resumes, so it is not added on
+ *   top. Older runtimes have no records: output tokens come from the
+ *   segment's messages, AIU from its last `usage_checkpoint`.
+ * - A `user.message` whose `source` is `agent-…` is the prompt a sub-agent
+ *   was given, not something the user typed: it starts no turn.
  */
 
 /** The two sources that read the runtime's shared session store. */
@@ -187,14 +195,34 @@ export function summarizeCliUsage(events: readonly CliEvent[]): CliUsage {
   let openOutput = 0;
   let openCheckpoint: number | undefined;
   const openCalls = new Map<string, number>();
+  type RecordTotals = { llmCalls: number; inputTokens: number; outputTokens: number; cachedTokens: number; reasoningTokens: number };
+  const openRecords = new Map<string, RecordTotals>();
+  let openRecordAiu: number | undefined;
   const closeOpenCalls = (): void => {
     openCalls.clear();
     openOutput = 0;
     openCheckpoint = undefined;
+    openRecords.clear();
+    openRecordAiu = undefined;
   };
 
   for (const event of events) {
-    if (event.type === 'assistant.message') {
+    if (event.type === 'session.usage_record') {
+      // Numbers and the model id only: never the usage or request ids.
+      const u = obj(event.data.usage);
+      const name = str(u.model) ?? 'unknown';
+      const entry = openRecords.get(name) ?? { llmCalls: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0, reasoningTokens: 0 };
+      entry.llmCalls += 1;
+      entry.inputTokens += num(u.inputTokens);
+      entry.outputTokens += num(u.outputTokens);
+      entry.cachedTokens += num(u.cacheReadTokens);
+      entry.reasoningTokens += num(u.reasoningTokens);
+      openRecords.set(name, entry);
+      const nano = obj(u.copilotUsage).totalNanoAiu;
+      if (typeof nano === 'number' && Number.isFinite(nano)) {
+        openRecordAiu = (openRecordAiu ?? 0) + nano;
+      }
+    } else if (event.type === 'assistant.message') {
       openOutput += num(event.data.outputTokens);
       const name = str(event.data.model) ?? 'unknown';
       openCalls.set(name, (openCalls.get(name) ?? 0) + 1);
@@ -230,14 +258,28 @@ export function summarizeCliUsage(events: readonly CliEvent[]): CliUsage {
     }
   }
   // The open segment: no shutdown has reported it yet.
-  for (const [name, calls] of openCalls) {
-    model(name).llmCalls += calls;
-  }
-  if (openOutput > 0) {
-    model([...openCalls.keys()][0] ?? 'unknown').outputTokens += openOutput;
-  }
-  if (openCheckpoint !== undefined) {
-    aiu = (aiu ?? 0) + openCheckpoint;
+  if (openRecords.size > 0) {
+    for (const [name, r] of openRecords) {
+      const entry = model(name);
+      entry.llmCalls += r.llmCalls;
+      entry.inputTokens += r.inputTokens;
+      entry.outputTokens += r.outputTokens;
+      entry.cachedTokens += r.cachedTokens;
+      entry.reasoningTokens += r.reasoningTokens;
+    }
+    if (openRecordAiu !== undefined) {
+      aiu = (aiu ?? 0) + openRecordAiu;
+    }
+  } else {
+    for (const [name, calls] of openCalls) {
+      model(name).llmCalls += calls;
+    }
+    if (openOutput > 0) {
+      model([...openCalls.keys()][0] ?? 'unknown').outputTokens += openOutput;
+    }
+    if (openCheckpoint !== undefined) {
+      aiu = (aiu ?? 0) + openCheckpoint;
+    }
   }
   for (const entry of usage.byModel.values()) {
     usage.inputTokens += entry.inputTokens;
@@ -249,6 +291,11 @@ export function summarizeCliUsage(events: readonly CliEvent[]): CliUsage {
     usage.aiuNano = aiu;
   }
   return usage;
+}
+
+/** The prompt a sub-agent was given, written as a `user.message` with `source: agent-<id>`. */
+function isSubAgentPrompt(event: CliEvent): boolean {
+  return str(event.data.source)?.startsWith('agent-') === true;
 }
 
 interface Walk {
@@ -328,7 +375,9 @@ function walk(input: CliSessionInput): Walk {
       firstMs = ms;
     }
     lastMs = Math.max(lastMs, ms);
-    if (event.type === 'user.message') {
+    if (event.type === 'user.message' && isSubAgentPrompt(event)) {
+      // Belongs to the turn that started the sub-agent.
+    } else if (event.type === 'user.message') {
       const text = str(event.data.content);
       firstPrompt ??= text;
       current = newTurn(ms, text);
